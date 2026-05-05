@@ -1,0 +1,88 @@
+name: 'MeowPass Secrets'
+description: 'Decrypt and inject MeowPass vault secrets into your CI/CD workflow'
+author: 'meowrithm'
+
+branding:
+  icon: 'lock'
+  color: 'orange'
+
+inputs:
+  vault_id:
+    description: 'Vault ID to pull secrets from'
+    required: true
+  token:
+    description: 'MeowPass API key (starts with mp_)'
+    required: true
+  master_key:
+    description: 'Pre-derived master key (hex-encoded). Get it from your keychain or meowpass doctor.'
+    required: true
+  salt:
+    description: 'Key salt (base64). Get it from meowpass whoami or the API.'
+    required: true
+  mode:
+    description: 'Mode: "env" writes .env file, "export" exports to GITHUB_ENV'
+    required: false
+    default: 'export'
+  env_file:
+    description: 'Output .env filename (only used when mode=env)'
+    required: false
+    default: '.env'
+
+outputs:
+  count:
+    description: 'Number of secrets injected'
+    value: ${{ steps.inject.outputs.count }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install MeowPass CLI
+      shell: bash
+      run: |
+        if ! command -v meowpass &> /dev/null; then
+          curl -fsSL https://raw.githubusercontent.com/meowrithm/homebrew-tap/main/install.sh | bash || {
+            echo "Fallback: installing via go"
+            go install github.com/chpecson/meowpass/cli@latest
+          }
+        fi
+
+    - name: Inject secrets
+      id: inject
+      shell: bash
+      env:
+        MEOWPASS_TOKEN: ${{ inputs.token }}
+        MEOWPASS_MASTER_KEY: ${{ inputs.master_key }}
+        MEOWPASS_SALT: ${{ inputs.salt }}
+      run: |
+        # Configure meowpass for non-interactive CI use
+        mkdir -p ~/.meowpass
+
+        # Write salt file
+        echo -n "$MEOWPASS_SALT" | base64 -d > ~/.meowpass/salt 2>/dev/null || \
+          python3 -c "import base64,sys; sys.stdout.buffer.write(base64.b64decode('$MEOWPASS_SALT'))" > ~/.meowpass/salt
+
+        # Store token and master key in keyring-compatible way
+        # For CI, we use environment variables directly
+        export MEOWPASS_CI_TOKEN="$MEOWPASS_TOKEN"
+        export MEOWPASS_CI_MASTER_KEY="$MEOWPASS_MASTER_KEY"
+
+        if [ "${{ inputs.mode }}" = "env" ]; then
+          meowpass pull --vault "${{ inputs.vault_id }}"
+          COUNT=$(grep -c '=' "${{ inputs.env_file }}" 2>/dev/null || echo 0)
+          echo "Wrote $COUNT secrets to ${{ inputs.env_file }}"
+          echo "count=$COUNT" >> $GITHUB_OUTPUT
+        else
+          # Export mode: write each secret to GITHUB_ENV
+          meowpass pull --vault "${{ inputs.vault_id }}"
+          if [ -f .env ]; then
+            COUNT=0
+            while IFS='=' read -r key value; do
+              [[ -z "$key" || "$key" == \#* ]] && continue
+              echo "$key=$value" >> $GITHUB_ENV
+              COUNT=$((COUNT + 1))
+            done < .env
+            rm -f .env
+            echo "Exported $COUNT secrets to GITHUB_ENV"
+            echo "count=$COUNT" >> $GITHUB_OUTPUT
+          fi
+        fi
